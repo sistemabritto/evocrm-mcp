@@ -46,6 +46,7 @@ Webhooks (com `TRACKING_WEBHOOK_TOKEN_FILE`): `POST /webhooks/asaas` (cabeçalho
 ### Módulo opcional: Jornadas e Segmentos (CRM com o motor Evo Flow)
 Liga com `JORNADAS_ENABLED=true`. Exige o Evo Flow ligado no CRM (o CRM faz proxy de `/journeys*` e `/segments*`); para as Jornadas executarem, o Evo Flow precisa do worker com Kafka e Temporal (`britto-wizard jornadas`).
 - Leitura: `jornadas_guia` (como montar gatilhos, nós e regras), `journeys_list`, `journey_get`, `journey_sessions_list`, `journey_sessions_stats`, `segments_list`, `segment_get`, `segment_contact_ids`, `segment_preview`.
+- Campanhas (mesmo módulo): `campanhas_guia`, `campaigns_list`, `campaign_get`, `campaign_stats`, `campaign_audience_count`, `campaign_audience_preview`, `campaign_execution_status`, `campaign_templates_list`, `campaign_create` (rascunho), `campaign_update`, `campaign_template_add`, `campaign_duplicate`, `campaign_schedule`, `campaign_execute`, `campaign_pause`, `campaign_resume`, `campaign_stop`, `campaign_delete`. Agendar, disparar, retomar e `journey_trigger` exigem `usuario_confirmou=true`.
 - Escrita: `journey_create` (cria desativada por padrão), `journey_update`, `journey_toggle_active`, `journey_duplicate`, `journey_delete`, `journey_trigger` (gatilho Webhook), `journey_session_cancel`, `segment_create`, `segment_update`, `segment_recompute`, `segment_delete`.
 
 ### Sessão e token fixo (0.7.0)
