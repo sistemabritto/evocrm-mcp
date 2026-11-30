@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig } from './dist/config.js';
 import { createMcpServer } from './dist/server.js';
 import { CrmClient } from './dist/crm-client.js';
@@ -109,6 +110,12 @@ const asm = { issuer: PUBLIC, authorization_endpoint: PUBLIC + '/authorize', tok
   token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'], scopes_supported: ['crm'], client_id_metadata_document_supported: true,
   authorization_response_iss_parameter_supported: true };   // RFC 9207: o /authorize sempre devolve iss
 
+// Clientes mais novos (ex.: ChatGPT) podem anunciar uma versão do protocolo que este SDK ainda não conhece.
+// Sem o cabeçalho, o transporte assume uma versão suportada; com ele, recusaria com 400.
+function toHeaders(req) { const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const pv = headers.get('mcp-protocol-version'); if (pv !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(pv)) headers.delete('mcp-protocol-version');
+  return headers; }
+
 // Proteção contra DNS rebinding: navegador só de origens conhecidas (o token Bearer continua obrigatório).
 const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://claude.com', 'https://chatgpt.com', 'https://grok.com', 'https://www.cursor.com', 'https://cursor.com']);
 async function handleMcp(req, res) {
@@ -118,7 +125,7 @@ async function handleMcp(req, res) {
   if (!rec || rec.exp < now()) return json(res, 401, { error: 'invalid_token' }, { 'WWW-Authenticate': `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource", scope="crm"` });
   if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' }, { Allow: 'POST' });
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
-  const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
   const server = createMcpServer(config, 'write');
   for (const name of DISABLED) server._registeredTools?.[name]?.disable?.();
@@ -140,7 +147,7 @@ async function handleAgentMcp(req, res, alvo) {
   if (!alvo.sha || !m || !timingSafeEqual(createHash('sha256').update(m[1]).digest(), alvo.sha)) return json(res, 401, { error: 'invalid_token' });
   if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' }, { Allow: 'POST' });
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
-  const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
   const server = createMcpServer(config, 'write', new CrmClient(config), alvo.toolset);
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
