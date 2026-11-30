@@ -13,7 +13,7 @@ test('jornadas: leitura e escrita separadas, apagar é destrutivo', () => {
   const leitura = Object.entries(t).filter(([, v]) => !v.w).map(([k]) => k).sort();
   assert.deepEqual(leitura, ['journey_get', 'journey_sessions_list', 'journey_sessions_stats', 'journeys_list', 'jornadas_guia',
     'segment_contact_ids', 'segment_get', 'segment_preview', 'segments_list'].sort());
-  assert.deepEqual(Object.entries(t).filter(([, v]) => v.destr).map(([k]) => k).sort(), ['journey_delete', 'journey_session_cancel', 'segment_delete']);
+  assert.deepEqual(Object.entries(t).filter(([, v]) => v.destr).map(([k]) => k).sort(), ['journey_delete', 'journey_session_cancel', 'journey_trigger', 'segment_delete']);
 });
 
 test('jornadas: caminhos e corpos no formato do Evo Flow', async () => {
@@ -23,7 +23,7 @@ test('jornadas: caminhos e corpos no formato do Evo Flow', async () => {
   assert.deepEqual(crm.calls.at(-1), { method: 'POST', path: '/journeys', query: {}, body: { name: 'Boas-vindas', description: undefined, isActive: false, flowTriggers: [{ id: 't', type: 'Label' }], flowData: { nodes: [], edges: [] } } });
   await t.journey_toggle_active({ journey_id: UUID });
   assert.equal(crm.calls.at(-1).path, `/journeys/${UUID}/toggle-active`);
-  await t.journey_trigger({ journey_id: UUID, contact_id: UUID, payload: { origem: 'site' } });
+  await t.journey_trigger({ journey_id: UUID, contact_id: UUID, payload: { origem: 'site' }, usuario_confirmou: true });
   assert.deepEqual(crm.calls.at(-1).body, { contact_id: UUID, data: { origem: 'site' } });
   await t.journey_sessions_list({ journey_id: UUID, status: 'failed', page: 1, limit: 20 });
   assert.deepEqual(crm.calls.at(-1), { method: 'GET', path: `/journeys/${UUID}/sessions`, query: { status: 'failed', page: 1, limit: 20 }, body: undefined });
@@ -31,4 +31,22 @@ test('jornadas: caminhos e corpos no formato do Evo Flow', async () => {
   assert.equal(crm.calls.at(-1).path, '/segments/preview');
   await assert.rejects(() => t.journey_update({ journey_id: UUID }), /ao menos um campo/);
   assert.match(GUIA_JORNADAS, /send-message-node/);
+});
+
+const { registerCampanhas } = await import('../dist/tools/campanhas.js');
+test('campanhas: envio e retomada são destrutivos; corpo em camelCase', async () => {
+  const t = {}; const flags = {}; const crm = fakeCrm();
+  registerCampanhas((n, d, s, w, run, destr) => { t[n] = run; flags[n] = { w, destr: !!destr }; }, crm);
+  assert.deepEqual(Object.entries(flags).filter(([, v]) => v.destr).map(([k]) => k).sort(),
+    ['campaign_delete', 'campaign_execute', 'campaign_resume', 'campaign_schedule', 'campaign_stop']);
+  await t.campaign_create({ title: 'Black', name: 'black-a', type: 'simple', channel_type: 'Channel::Whatsapp', inbox_id: UUID, send_to_all: false, tags: ['lead'] });
+  const b = crm.calls.at(-1).body;
+  assert.equal(crm.calls.at(-1).path, '/campaigns');
+  assert.equal(b.channelType, 'Channel::Whatsapp'); assert.equal(b.inboxId, UUID); assert.deepEqual(b.tags, ['lead']);
+  await assert.rejects(() => t.campaign_execute({ campaign_id: UUID, usuario_confirmou: false }), /usuario_confirmou/);
+  await assert.rejects(() => t.campaign_update({ campaign_id: UUID, changes: { scheduleTo: 'x' } }), /não editáveis/);
+  await t.campaign_schedule({ campaign_id: UUID, schedule_to: '2026-12-01T09:00:00-03:00', usuario_confirmou: true });
+  assert.deepEqual(crm.calls.at(-1).body, { scheduleTo: '2026-12-01T09:00:00-03:00' });
+  await t.campaign_template_add({ campaign_id: UUID, message_template_id: UUID, variant: 'B' });
+  assert.deepEqual(crm.calls.at(-1), { method: 'POST', path: `/campaigns/${UUID}/templates`, query: {}, body: { messageTemplateId: UUID, variant: 'B' } });
 });

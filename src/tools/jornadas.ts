@@ -1,7 +1,7 @@
 // Jornadas e Segmentos (motor Evo Flow). Só funciona em CRMs com o Evo Flow ligado (EVO_FLOW_ENABLED no CRM);
 // o CRM faz proxy de /journeys* e /segments* para o motor. Ligue com JORNADAS_ENABLED=true.
 import { z } from 'zod';
-import type { CrmClient } from '../crm-client.js';
+import { CrmError, type CrmClient } from '../crm-client.js';
 import { id, requireChanges } from './shared.js';
 import type { Register } from './types.js';
 
@@ -86,8 +86,11 @@ export function registerJornadas(register: Register, crm: CrmClient) {
     async ({ journey_id }) => (await crm.request('DELETE', `/journeys/${journey_id}`)).data ?? { deleted: true }, true);
   register('journey_trigger', 'Dispara uma Jornada com gatilho Webhook para um contato. Pode mandar mensagens a uma pessoa real.', {
     journey_id: id, contact_id: id, payload: json.optional().describe('Dados extras disponíveis como variáveis.'),
-  }, true, async ({ journey_id, contact_id, payload }) =>
-    (await crm.request('POST', `/journeys/trigger/${journey_id}`, {}, { contact_id, data: payload ?? {} })).data);
+    usuario_confirmou: z.boolean().describe('true somente depois que o usuário confirmou explicitamente este disparo.'),
+  }, true, async ({ journey_id, contact_id, payload, usuario_confirmou }) => {
+    if (usuario_confirmou !== true) throw new CrmError('confirmation_required', 'Pode mandar mensagem a uma pessoa real: pergunte ao usuário e repita com usuario_confirmou=true.');
+    return (await crm.request('POST', `/journeys/trigger/${journey_id}`, {}, { contact_id, data: payload ?? {} })).data;
+  }, true);
 
   // ---------- Sessões (cada contato que passa por uma Jornada)
   register('journey_sessions_list', 'Lista as sessões de uma Jornada (quem está ou passou por ela e em que passo).', {

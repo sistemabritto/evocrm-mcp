@@ -17,6 +17,7 @@ import { registerAssinatura } from './tools/assinatura.js';
 import { registerAsaas, registerAsaasAgente } from './tools/asaas.js';
 import { registerTrafego } from './tools/trafego.js';
 import { registerJornadas } from './tools/jornadas.js';
+import { registerCampanhas } from './tools/campanhas.js';
 import { registerEquipe, registerEquipeAgente } from './tools/equipe.js';
 import { registerJuridico, registerJuridicoAgente } from './tools/juridico.js';
 import { legalSettings } from './legal/state.js';
@@ -37,6 +38,9 @@ const recoveryTools: Record<string, string[]> = {
   djen_consultar_agora: ['publicacoes_listar'],
   journey_create: ['journeys_list'], journey_update: ['journey_get'], journey_toggle_active: ['journey_get'], journey_duplicate: ['journeys_list'],
   journey_delete: ['journeys_list'], journey_trigger: ['journey_sessions_list'], journey_session_cancel: ['journey_sessions_list'],
+  campaign_create: ['campaigns_list'], campaign_update: ['campaign_get'], campaign_template_add: ['campaign_templates_list'], campaign_duplicate: ['campaigns_list'],
+  campaign_schedule: ['campaign_get'], campaign_execute: ['campaign_execution_status'], campaign_pause: ['campaign_get'], campaign_resume: ['campaign_execution_status'],
+  campaign_stop: ['campaign_get'], campaign_delete: ['campaigns_list'],
   segment_create: ['segments_list'], segment_update: ['segment_get'], segment_recompute: ['segment_get'], segment_delete: ['segments_list'],
 };
 // Credenciais de canais (tokens do Evolution, chaves da Meta, senhas) nunca vão para o modelo.
@@ -98,6 +102,6 @@ export function createMcpServer(config: Config, scope: Scope = config.scope, crm
   // Módulo opcional: funil de tráfego (CRMs evo-jud-crm com a API /tracking).
   if (process.env.TRACKING_ENABLED === 'true') registerTrafego(register, crm);
   // Módulo opcional: Jornadas e Segmentos (CRMs com o motor Evo Flow ligado).
-  if (process.env.JORNADAS_ENABLED === 'true') registerJornadas(register, crm);
+  if (process.env.JORNADAS_ENABLED === 'true') { registerJornadas(register, crm); registerCampanhas(register, crm); }
   return server;
 }
