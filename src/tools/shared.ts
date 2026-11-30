@@ -7,7 +7,7 @@ export const pagination = {
   page: z.number().int().min(1).max(10000).default(1).describe('Página, começando em 1. Mantenha o mesmo limite entre páginas.'),
   limit: z.number().int().min(1).max(MAX_LIMIT).default(20).describe('Máximo de registros retornados por página (1 a 100).'),
 };
-export const customFields = z.record(z.string(), z.json()).describe('Campos personalizados em JSON. O objeto substitui os campos existentes; consulte e preserve os valores necessários.');
+export const customFields = z.record(z.string(), z.unknown()).describe('Campos personalizados em JSON. O objeto substitui os campos existentes; consulte e preserve os valores necessários.');
 export function requireChanges(value: object) {
   if (!Object.values(value).some(v => v !== undefined)) throw new CrmError('invalid_arguments', 'Informe ao menos um campo para atualizar.');
 }

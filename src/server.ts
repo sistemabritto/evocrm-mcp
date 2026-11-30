@@ -16,6 +16,7 @@ import { registerAdmin } from './tools/admin.js';
 import { registerAssinatura } from './tools/assinatura.js';
 import { registerAsaas, registerAsaasAgente } from './tools/asaas.js';
 import { registerTrafego } from './tools/trafego.js';
+import { registerJornadas } from './tools/jornadas.js';
 import { registerEquipe, registerEquipeAgente } from './tools/equipe.js';
 import { registerJuridico, registerJuridicoAgente } from './tools/juridico.js';
 import { legalSettings } from './legal/state.js';
@@ -34,6 +35,9 @@ const recoveryTools: Record<string, string[]> = {
   task_update: ['tasks_list'], task_cancel: ['tasks_list'], task_reopen: ['tasks_list'], label_create: ['labels_list'], custom_attribute_create: ['custom_attributes_list'],
   prazo_registrar: ['publicacoes_listar'], asaas_cliente_criar: ['asaas_clientes_buscar'], asaas_cobranca_criar: ['asaas_cobrancas_listar'], assinatura_enviar: ['assinatura_documentos_buscar'], assinatura_modelo_criar: ['assinatura_modelos_buscar'], agenda_google_configurar: ['agenda_google_status'], agenda_sincronizar_prazos: ['agenda_google_status'], emails_processar: ['publicacoes_listar'], processo_vincular_cliente: ['processos_vinculados'],
   djen_consultar_agora: ['publicacoes_listar'],
+  journey_create: ['journeys_list'], journey_update: ['journey_get'], journey_toggle_active: ['journey_get'], journey_duplicate: ['journeys_list'],
+  journey_delete: ['journeys_list'], journey_trigger: ['journey_sessions_list'], journey_session_cancel: ['journey_sessions_list'],
+  segment_create: ['segments_list'], segment_update: ['segment_get'], segment_recompute: ['segment_get'], segment_delete: ['segments_list'],
 };
 // Credenciais de canais (tokens do Evolution, chaves da Meta, senhas) nunca vão para o modelo.
 const SECRET_KEY = /(token|secret|password|passwd|api_?key|apikey|access_key|private_key|webhook_verify|hmac|credential)/i;
@@ -93,5 +97,7 @@ export function createMcpServer(config: Config, scope: Scope = config.scope, crm
   registerAsaas(register);
   // Módulo opcional: funil de tráfego (CRMs evo-jud-crm com a API /tracking).
   if (process.env.TRACKING_ENABLED === 'true') registerTrafego(register, crm);
+  // Módulo opcional: Jornadas e Segmentos (CRMs com o motor Evo Flow ligado).
+  if (process.env.JORNADAS_ENABLED === 'true') registerJornadas(register, crm);
   return server;
 }

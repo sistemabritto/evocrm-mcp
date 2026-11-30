@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { SUPPORTED_PROTOCOL_VERSIONS, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListPromptsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig } from './dist/config.js';
 import { createMcpServer } from './dist/server.js';
 import { CrmClient } from './dist/crm-client.js';
@@ -18,7 +19,11 @@ const ORG = env.MCP_ORG_NAME || 'Evo CRM';                            // nome ex
 const STATE = env.STATE_FILE || '/data/state.json';
 const PASS_HASH = (env.CONNECTOR_PASSWORD_SCRYPT_FILE ? readFileSync(env.CONNECTOR_PASSWORD_SCRYPT_FILE, 'utf8') : env.CONNECTOR_PASSWORD_SCRYPT || '').trim(); // salt_hex:hash_hex
 const DISABLED = (env.MCP_DISABLED_TOOLS || '').split(',').map(s => s.trim()).filter(Boolean);
-const ACCESS_TTL = 3600, REFRESH_TTL = 30 * 86400, CODE_TTL = 300;
+// Sessão: ACCESS_TTL_SECONDS (padrão 1 h) e REFRESH_TTL_DAYS (padrão 30). Conector de dono único pode usar valores longos.
+const ttl = (v, def, min, max) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : def; };
+const ACCESS_TTL = ttl(env.ACCESS_TTL_SECONDS, 3600, 300, 30 * 86400), REFRESH_TTL = ttl(env.REFRESH_TTL_DAYS, 30, 1, 365) * 86400, CODE_TTL = 300;
+// Token fixo opcional (Claude Code, Codex, scripts): Authorization: Bearer <conteúdo de STATIC_TOKEN_FILE>.
+const STATIC_SHA = env.STATIC_TOKEN_FILE && existsSync(env.STATIC_TOKEN_FILE) ? createHash('sha256').update(readFileSync(env.STATIC_TOKEN_FILE, 'utf8').trim()).digest() : null;
 if (!PUBLIC.startsWith('https://') || !/^[a-f0-9]{32}:[a-f0-9]{128}$/.test(PASS_HASH)) { console.error('Config inválida (PUBLIC_URL/senha).'); process.exit(1); }
 const config = loadConfig({ ...env, MCP_SCOPE: 'write' }, 'stdio');
 delete env.EVOCRM_API_TOKEN;
@@ -109,18 +114,33 @@ const asm = { issuer: PUBLIC, authorization_endpoint: PUBLIC + '/authorize', tok
   token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'], scopes_supported: ['crm'], client_id_metadata_document_supported: true,
   authorization_response_iss_parameter_supported: true };   // RFC 9207: o /authorize sempre devolve iss
 
+// Clientes mais novos (ex.: ChatGPT) podem anunciar uma versão do protocolo que este SDK ainda não conhece.
+// Sem o cabeçalho, o transporte assume uma versão suportada; com ele, recusaria com 400.
+function toHeaders(req) { const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const pv = headers.get('mcp-protocol-version'); if (pv !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(pv)) headers.delete('mcp-protocol-version');
+  return headers; }
+
+// ChatGPT e Claude pedem recursos e prompts ao conectar; sem essas listas o SDK responde "Method not found".
+function withEmptyLists(server) {
+  const s = server.server; s.registerCapabilities({ resources: {}, prompts: {} });
+  s.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [] }));
+  s.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+  s.setRequestHandler(ListPromptsRequestSchema, () => ({ prompts: [] }));
+  return server; }
+
 // Proteção contra DNS rebinding: navegador só de origens conhecidas (o token Bearer continua obrigatório).
 const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://claude.com', 'https://chatgpt.com', 'https://grok.com', 'https://www.cursor.com', 'https://cursor.com']);
 async function handleMcp(req, res) {
   if (req.headers.origin && !ALLOWED_ORIGINS.has(req.headers.origin)) return json(res, 403, { error: 'Origem não autorizada.' });
   const m = (req.headers.authorization || '').match(/^Bearer ([A-Za-z0-9_-]{20,200})$/);
   const rec = m && db.access[sha(m[1])];
-  if (!rec || rec.exp < now()) return json(res, 401, { error: 'invalid_token' }, { 'WWW-Authenticate': `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource", scope="crm"` });
+  const fixo = m && STATIC_SHA && timingSafeEqual(createHash('sha256').update(m[1]).digest(), STATIC_SHA);
+  if (!fixo && (!rec || rec.exp < now())) return json(res, 401, { error: 'invalid_token' }, { 'WWW-Authenticate': `Bearer resource_metadata="${PUBLIC}/.well-known/oauth-protected-resource", scope="crm"` });
   if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' }, { Allow: 'POST' });
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
-  const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
-  const server = createMcpServer(config, 'write');
+  const server = withEmptyLists(createMcpServer(config, 'write'));
   for (const name of DISABLED) server._registeredTools?.[name]?.disable?.();
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try { await server.connect(transport); const r = await transport.handleRequest(request);
@@ -140,9 +160,9 @@ async function handleAgentMcp(req, res, alvo) {
   if (!alvo.sha || !m || !timingSafeEqual(createHash('sha256').update(m[1]).digest(), alvo.sha)) return json(res, 401, { error: 'invalid_token' });
   if (req.method !== 'POST') return json(res, 405, { error: 'Use POST.' }, { Allow: 'POST' });
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
-  const headers = new Headers(); for (const [k, v] of Object.entries(req.headers)) if (v !== undefined) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
-  const server = createMcpServer(config, 'write', new CrmClient(config), alvo.toolset);
+  const server = withEmptyLists(createMcpServer(config, 'write', new CrmClient(config), alvo.toolset));
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try { await server.connect(transport); const r = await transport.handleRequest(request);
     res.writeHead(r.status, { ...Object.fromEntries(r.headers), 'Cache-Control': 'no-store' }); res.end(Buffer.from(await r.arrayBuffer()));

@@ -6,7 +6,7 @@ import type { Register } from './types.js';
 export function registerMessages(register: Register, crm: CrmClient) {
   register('messages_list', 'Lista mensagens em ordem cronológica. O upstream usa cursor, não número de página: avance com next_before ou next_after. Sem cursor, retorna as mais recentes.', {
     conversation_id: id,
-    page: z.literal(1).default(1).describe('Sempre 1: mensagens usam before/after em vez de páginas numéricas.'),
+    page: z.number().int().min(1).max(1).default(1).describe('Sempre 1: mensagens usam before/after em vez de páginas numéricas.'),
     limit: z.number().int().min(1).max(20).default(20).describe('Máximo de mensagens (1 a 20), compatível com a janela do upstream.'),
     before: id.optional().describe('ID da mensagem mais antiga vista, para buscar mensagens anteriores.'),
     after: id.optional().describe('ID da mensagem mais recente vista, para buscar mensagens posteriores. Não combine com before.'),
