@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
+import { SUPPORTED_PROTOCOL_VERSIONS, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListPromptsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig } from './dist/config.js';
 import { createMcpServer } from './dist/server.js';
 import { CrmClient } from './dist/crm-client.js';
@@ -116,6 +116,14 @@ function toHeaders(req) { const headers = new Headers(); for (const [k, v] of Ob
   const pv = headers.get('mcp-protocol-version'); if (pv !== null && !SUPPORTED_PROTOCOL_VERSIONS.includes(pv)) headers.delete('mcp-protocol-version');
   return headers; }
 
+// ChatGPT e Claude pedem recursos e prompts ao conectar; sem essas listas o SDK responde "Method not found".
+function withEmptyLists(server) {
+  const s = server.server; s.registerCapabilities({ resources: {}, prompts: {} });
+  s.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [] }));
+  s.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
+  s.setRequestHandler(ListPromptsRequestSchema, () => ({ prompts: [] }));
+  return server; }
+
 // Proteção contra DNS rebinding: navegador só de origens conhecidas (o token Bearer continua obrigatório).
 const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://claude.com', 'https://chatgpt.com', 'https://grok.com', 'https://www.cursor.com', 'https://cursor.com']);
 async function handleMcp(req, res) {
@@ -127,7 +135,7 @@ async function handleMcp(req, res) {
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
   const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
-  const server = createMcpServer(config, 'write');
+  const server = withEmptyLists(createMcpServer(config, 'write'));
   for (const name of DISABLED) server._registeredTools?.[name]?.disable?.();
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try { await server.connect(transport); const r = await transport.handleRequest(request);
@@ -149,7 +157,7 @@ async function handleAgentMcp(req, res, alvo) {
   let body; try { body = await readBody(req, 1024 * 1024); } catch { return json(res, 413, { error: 'Corpo grande demais.' }); }
   const headers = toHeaders(req);
   const request = new Request(new URL(req.url, 'http://localhost'), { method: 'POST', headers, body });
-  const server = createMcpServer(config, 'write', new CrmClient(config), alvo.toolset);
+  const server = withEmptyLists(createMcpServer(config, 'write', new CrmClient(config), alvo.toolset));
   const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   try { await server.connect(transport); const r = await transport.handleRequest(request);
     res.writeHead(r.status, { ...Object.fromEntries(r.headers), 'Cache-Control': 'no-store' }); res.end(Buffer.from(await r.arrayBuffer()));
