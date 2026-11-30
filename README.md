@@ -43,6 +43,16 @@ Dica: crie a chave no Asaas com permissões mínimas (clientes e cobranças) e s
 Liga com `TRACKING_ENABLED=true`. Ferramentas no conector: `trafego_funil` (do clique ao pagamento, por origem e período, com números brutos, % e custos), `trafego_campanhas`, `trafego_status`, `trafego_links` (links de WhatsApp com código de origem: sem prefixo = Meta, `G` Google, `S` site, `P` Postiz, `O` OpenReply, `IG` Instagram), `trafego_origem_definir` e `trafego_marco_registrar`.
 Webhooks (com `TRACKING_WEBHOOK_TOKEN_FILE`): `POST /webhooks/asaas` (cabeçalho `asaas-access-token`; pagamento recebido → `pagamento_efetuado`, casado pelo `externalReference` = ID do contato ou pelo telefone/e-mail do cliente) e `POST /webhooks/docuseal` (cabeçalho `x-tracking-token`; envio concluído → `contrato_assinado` por signatário).
 
+### Módulo opcional: Jornadas e Segmentos (CRM com o motor Evo Flow)
+Liga com `JORNADAS_ENABLED=true`. Exige o Evo Flow ligado no CRM (o CRM faz proxy de `/journeys*` e `/segments*`); para as Jornadas executarem, o Evo Flow precisa do worker com Kafka e Temporal (`britto-wizard jornadas`).
+- Leitura: `jornadas_guia` (como montar gatilhos, nós e regras), `journeys_list`, `journey_get`, `journey_sessions_list`, `journey_sessions_stats`, `segments_list`, `segment_get`, `segment_contact_ids`, `segment_preview`.
+- Escrita: `journey_create` (cria desativada por padrão), `journey_update`, `journey_toggle_active`, `journey_duplicate`, `journey_delete`, `journey_trigger` (gatilho Webhook), `journey_session_cancel`, `segment_create`, `segment_update`, `segment_recompute`, `segment_delete`.
+
+### Sessão e token fixo (0.7.0)
+- `ACCESS_TTL_SECONDS` (padrão 3600, até 30 dias) e `REFRESH_TTL_DAYS` (padrão 30, até 365): duração do login no ChatGPT/Claude.
+- `STATIC_TOKEN_FILE`: arquivo com um token fixo aceito em `Authorization: Bearer` no `/mcp` (Claude Code, Codex, scripts).
+- Compatibilidade: listas vazias de recursos e prompts, versão de protocolo desconhecida tolerada e schemas sem `$ref` (ChatGPT).
+
 Recomendação para agentes nativos de e-mail: o Evo CRM envia a resposta do agente como e-mail ao remetente. Use um fork que transforme a saída do agente em nota privada em caixas de e-mail (ver `evo-ai-crm-community`, `Message#force_private_for_silent_bot`).
 
 ## Instalação
