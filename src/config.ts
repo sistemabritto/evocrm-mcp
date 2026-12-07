@@ -1,4 +1,4 @@
-export const VERSION = '0.8.0';
+export const VERSION = '1.0.0';
 export const MAX_LIMIT = 100;
 export type Scope = 'read' | 'write';
 export interface Config {
