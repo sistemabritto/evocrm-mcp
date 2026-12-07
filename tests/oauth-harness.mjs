@@ -41,7 +41,7 @@ export async function start(t, run, extraEnv = {}) {
   for (let i = 0; i < 100; i++) {
     const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('wait'), 50))]);
     if (code !== 'wait') throw new Error(`servidor saiu (${code}): ${stderr}`);
-    try { if ((await fetch(`${base}/healthz`)).status) return { base, stop: async () => { child.kill('SIGTERM'); await exited; } }; } catch { /* subindo */ }
+    try { if ((await fetch(`${base}/healthz`)).status === 200) return { base, stop: async () => { child.kill('SIGTERM'); await exited; } }; } catch { /* subindo */ }
   }
   throw new Error(`servidor não subiu: ${stderr}`);
 }

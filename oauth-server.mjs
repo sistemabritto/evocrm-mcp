@@ -2,7 +2,9 @@
 // Single-owner login: one connector password (scrypt hash in env). Tokens are opaque, stored hashed.
 import { createServer } from 'node:http';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { readFileSync, writeFileSync, renameSync, existsSync, copyFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeSync, openSync, fsyncSync, closeSync, statSync, renameSync, existsSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { isIP } from 'node:net';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { SUPPORTED_PROTOCOL_VERSIONS, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListPromptsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { loadConfig } from './dist/config.js';
@@ -73,8 +75,15 @@ let db = { clients: {}, access: {}, refresh: {}, tombstones: {} };
 let storageHealthy = true;
 let writeHealthy = true;
 let reloadRequired = false;
+// Assinatura do último arquivo validado (inode, tamanho, mtime, ctime): sem mudança, a requisição não relê nem reprocessa o estado.
+// null = nenhum arquivo visto ainda (instalação nova). Depois de visto, o sumiço do arquivo é falha de armazenamento.
+let stateSig = null;
+const sigOf = () => { const s = statSync(STATE); return [s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':'); };
+// Famílias revogadas por replay neste processo: reaplicadas se o estado for recarregado do disco.
+const revoked = new Map();
 try {
   if (existsSync(STATE)) {
+    stateSig = sigOf();
     const loaded = JSON.parse(readFileSync(STATE, 'utf8'));
     validateState(loaded);
     db = { ...db, ...loaded }; db.tombstones ??= {};
@@ -92,11 +101,18 @@ const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unav
       ...candidate,
       codes: candidate.codes instanceof Map ? Object.fromEntries(candidate.codes) : candidate.codes
     };
-    writeFileSync(STATE + '.tmp', JSON.stringify(toSave), { mode: 0o600 });
+    // fsync do arquivo e da pasta: o token só é devolvido depois que a rotação está no disco.
+    const fd = openSync(STATE + '.tmp', 'w', 0o600);
+    try { const buf = Buffer.from(JSON.stringify(toSave)); for (let o = 0; o < buf.length;) o += writeSync(fd, buf, o); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(STATE + '.tmp', STATE);
-    db = candidate; writeHealthy = true;
+    db = candidate; stateSig = sigOf();
+    const dir = openSync(dirname(STATE), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); }
+    writeHealthy = true;
   }
   catch (e) { writeHealthy = false; console.error('OAuth: falha persistência'); throw Error('state_unavailable'); } };
+// Replay confirmado: a família sai da memória mesmo se a gravação falhar (a próxima gravação persiste a revogação).
+const revokeNow = (family, client_id) => { const candidate = structuredClone(db); revokeFamily(candidate, family, client_id); revoked.set(family, client_id);
+  try { commit(candidate); } catch (e) { db = candidate; throw e; } };
 
 // Maps globais para codes e txns (carregados do state se existirem)
 const codes = (db.codes instanceof Map) ? db.codes :
@@ -112,7 +128,7 @@ const usedAuthz = new Map();                                              // jti
 const authzMac = payload => createHmac('sha256', AUTHZ_KEY).update(`evo-authz-v1.${payload}`).digest();
 const signAuthz = value => { const p = Buffer.from(JSON.stringify(value)).toString('base64url'); return `${p}.${authzMac(p).toString('base64url')}`; };
 const verifyAuthz = token => {
-  if (typeof token !== 'string' || token.length > 8192) return null;
+  if (typeof token !== 'string' || token.length > 32768) return null;
   const parts = token.split('.');
   if (parts.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(parts[0]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[1])) return null;
   const given = Buffer.from(parts[1], 'base64url'); const want = authzMac(parts[0]);
@@ -133,10 +149,11 @@ const EXACT_REDIRECTS = new Set([
   'https://claude.ai/api/mcp/auth_callback',      // Claude web/desktop/mobile
   'https://claude.com/api/mcp/auth_callback',     // Claude (domínio novo; aceito na 0.8.0 em produção)
   'https://chatgpt.com/connector_platform_oauth_redirect', // ChatGPT platform
+  'https://chatgpt.com/connector/oauth',                    // ChatGPT (forma sem callback_id; aceita na 0.8.0)
 ]);
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
 const isLoopback = x => x.protocol === 'http:' && LOOPBACK.includes(x.hostname) && /^\/callback(\/[A-Za-z0-9_-]{1,64})?$/.test(x.pathname) && !x.search && !x.hash;
-const okRedirect = (u) => { try { const x = new URL(u);
+const okRedirect = (u) => { try { if (u.length > 512) return false; const x = new URL(u);
   if (EXACT_REDIRECTS.has(x.href)) return true;
   // ChatGPT: chatgpt.com/connector/oauth/{callback_id}
   if (x.protocol === 'https:' && x.host === 'chatgpt.com' && !x.username && !x.password && /^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(x.pathname) && !x.search && !x.hash) return true;
@@ -151,23 +168,45 @@ const appName = host => /claude|anthropic/.test(host) ? 'Claude' : /chatgpt|open
 // CIMD (client_id = URL do documento): APENAS URLs oficiais conhecidas. Sem redirect follow.
 const allowedCimd = id => id === 'https://claude.ai/oauth/claude-code-client-metadata' ||
   id === 'https://claude.ai/oauth/mcp-oauth-client-metadata';
-const cimdCache = new Map();
+const cimdCache = new Map();      // id -> { client, exp, stale }: depois de exp, vale até stale só se o documento estiver fora do ar
+const cimdPending = new Map();    // uma consulta por id de cada vez
+const cimdRetry = new Map();      // após falha, espera 30 s antes de consultar de novo
+async function fetchCimd(id) {
+  const r = await fetch(id, { redirect: 'error', signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' } });
+  if (!r.ok) throw Error('cimd_unavailable');
+  const txt = await r.text(); if (txt.length > 20000) throw Error('cimd_unavailable'); const m = JSON.parse(txt);
+  if (m.client_id !== id || !Array.isArray(m.redirect_uris)) throw Error('cimd_unavailable');
+  const client = { client_id: id, redirect_uris: m.redirect_uris.filter(u => typeof u === 'string' && okRedirect(u) && (!isLoopback(new URL(u)) || id === 'https://claude.ai/oauth/claude-code-client-metadata')), client_name: String(m.client_name || 'Claude Code').slice(0, 80), cimd: true };
+  if (!client.redirect_uris.length) throw Error('cimd_unavailable');
+  cimdCache.set(id, { client, exp: Date.now() + 600e3, stale: Date.now() + 86400e3 }); return client;
+}
+// Cadastros DCR ainda sem login ficam só em memória (o mais antigo sai quando lota) e vão ao disco depois da senha correta.
+// O bilhete do /authorize leva o cadastro assinado: depois que o formulário abre, um flood no /register não derruba o login.
+const PENDING_MAX = 2000;
+const pendingClients = new Map();
 async function getClient(id) {
-  if (Object.hasOwn(db.clients, id)) return db.clients[id];
+  if (Object.hasOwn(db.clients, id)) return Array.isArray(db.clients[id].redirect_uris) ? db.clients[id] : null;
+  if (pendingClients.has(id)) return pendingClients.get(id);
   if (!allowedCimd(id)) return null;
-  const hit = cimdCache.get(id); if (hit && hit.exp > Date.now()) return hit.client;
-  try { const r = await fetch(id, { redirect: 'error', signal: AbortSignal.timeout(5000), headers: { Accept: 'application/json' } });
-    if (!r.ok) { if (r.status >= 500 || r.status === 429) throw Error('cimd_unavailable'); return null; } const txt = await r.text(); if (txt.length > 20000) return null; const m = JSON.parse(txt);
-    if (m.client_id !== id || !Array.isArray(m.redirect_uris)) return null;
-    const client = { client_id: id, redirect_uris: m.redirect_uris.filter(u => typeof u === 'string' && okRedirect(u) && (!isLoopback(new URL(u)) || id === 'https://claude.ai/oauth/claude-code-client-metadata')), client_name: String(m.client_name || 'Claude Code').slice(0, 80), cimd: true };
-    if (!client.redirect_uris.length) return null;
-    cimdCache.set(id, { client, exp: Date.now() + 600e3 }); return client;
-  } catch { throw Error('cimd_unavailable'); }
+  const hit = cimdCache.get(id), agora = Date.now(); if (hit && hit.exp > agora) return hit.client;
+  try {
+    if ((cimdRetry.get(id) || 0) > agora) throw Error('cimd_unavailable');
+    if (!cimdPending.has(id)) cimdPending.set(id, fetchCimd(id).catch(e => { cimdRetry.set(id, Date.now() + 30e3); throw e; }).finally(() => cimdPending.delete(id)));
+    return await cimdPending.get(id);
+  } catch { if (hit && hit.stale > agora) return hit.client; throw Error('cimd_unavailable'); }
 }
 
-const ipOf = req => (req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean).pop() || req.socket.remoteAddress || '?';
-const limited = ip => { const t = Date.now(); const f = (fails.get(ip) || []).filter(x => t - x < 15 * 60e3); fails.set(ip, f);
-  const g = [...fails.values()].flat().filter(x => t - x < 3600e3).length; return f.length >= 5 || g >= 30; };
+const ipOf = req => { const ip = (req.headers['x-forwarded-for'] || '').split(',').map(s => s.trim()).filter(Boolean).pop() || req.socket.remoteAddress || ''; return isIP(ip) ? ip : '?'; };
+const pruneFails = () => { const t = Date.now(); for (const [k, v] of fails) { const f = v.filter(x => t - x < 3600e3); if (f.length) fails.set(k, f); else fails.delete(k); } };
+// Navegador que já acertou a senha recebe um cookie assinado e tem contador próprio: erros de terceiros (por IP ou no total) não
+// bloqueiam o dono. O cookie não autentica: a senha continua obrigatória. A chave deriva do hash da senha (trocar a senha anula).
+const DEVICE_KEY = createHmac('sha256', PASS_HASH).update('evo-device-v1').digest();
+const deviceMac = id => createHmac('sha256', DEVICE_KEY).update(id).digest('base64url');
+const deviceOf = req => { const m = (req.headers.cookie || '').match(/(?:^|;\s*)__Host-evo_dev=([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})(?:;|$)/);
+  return m && timingSafeEqual(Buffer.from(m[2]), Buffer.from(deviceMac(m[1]))) ? m[1] : null; };
+const deviceCookie = id => `__Host-evo_dev=${id}.${deviceMac(id)}; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax`;
+const limited = key => { const t = Date.now(); if ((fails.get(key) || []).filter(x => t - x < 15 * 60e3).length >= 5) return true;
+  return !key.startsWith('dev:') && [...fails].filter(([k]) => !k.startsWith('dev:')).flatMap(([, v]) => v).filter(x => t - x < 3600e3).length >= 30; };
 const checkPass = p => { const [s, h] = PASS_HASH.split(':'); const d = scryptSync(String(p || ''), Buffer.from(s, 'hex'), 64);
   return timingSafeEqual(d, Buffer.from(h, 'hex')); };
 
@@ -221,12 +260,15 @@ function withEmptyLists(server) {
 // Função para verificar saúde do armazenamento tentando ler o state file
 function checkStorageHealth() {
   try {
-    if (reloadRequired && !existsSync(STATE)) throw Error('state missing');
+    if ((reloadRequired || stateSig) && !existsSync(STATE)) throw Error('state missing');
     if (existsSync(STATE)) {
+      const sig = sigOf();
+      if (!reloadRequired && sig === stateSig) { storageHealthy = true; return true; }
       const content = readFileSync(STATE, 'utf8');
       const state = JSON.parse(content);
       validateState(state);
-      if (reloadRequired) { db = state; db.tombstones ??= {}; reloadRequired = false; }
+      if (reloadRequired) { db = state; db.tombstones ??= {}; delete db.codes; delete db.txns; for (const [f, c] of revoked) revokeFamily(db, f, c); reloadRequired = false; }
+      stateSig = sig;
     }
     storageHealthy = true; return true;
   } catch {
@@ -273,7 +315,7 @@ async function handleAgentMcp(req, res, alvo) {
   } catch { if (!res.headersSent) json(res, 500, { error: 'Falha MCP.' }); } finally { await server.close(); }
 }
 
-// Poda de vencidos: remove access/refresh expirados, codes/txns expirados, clientes elegíveis (>=24h sem uso, sem token ativo, sem code pendente)
+// Poda de vencidos: access, refresh e lápides
 function pruneExpired() {
   if (!checkStorageHealth()) throw Error('state_unavailable');
   const t = now(), ms = Date.now();
@@ -316,23 +358,11 @@ createServer(async (req, res) => {
       // Loopback só é válido para CIMD (Claude Code) que não usa /register; rejeitar loopback aqui
       const uris = (Array.isArray(m.redirect_uris) ? m.redirect_uris : []).filter(u => typeof u === 'string' && okRedirect(u) && !isLoopback(new URL(u))).slice(0, 10);
       if (!uris.length) return json(res, 400, { error: 'invalid_redirect_uri', error_description: 'Somente callbacks do Claude (web/desktop) e ChatGPT/Codex são aceitos.' });
-      try { pruneExpired(); } catch { return json(res, 503, { error: 'temporarily_unavailable', error_description: 'armazenamento indisponível' }); }
-      if (Object.keys(db.clients).length >= 500) {
-        const candidate = structuredClone(db); const t = now();
-        for (const [id, c] of Object.entries(candidate.clients)) {
-          if (c.usage_tracked === true && !c.first_token_at && Number.isFinite(c.created) && t > c.created + 86400 &&
-              !Object.values(candidate.access).some(v => v.client_id === id && v.exp > t) &&
-              !Object.values(candidate.refresh).some(v => v.client_id === id && v.exp > t) &&
-              ![...codes.values()].some(v => v.client_id === id && v.exp > Date.now())) delete candidate.clients[id];
-        }
-        if (Object.keys(candidate.clients).length !== Object.keys(db.clients).length) commit(candidate);
-      }
-      if (Object.keys(db.clients).length >= 500) { console.error('OAuth: limite de clientes atingido'); return json(res, 400, { error: 'invalid_client_metadata', error_description: 'limite de clientes' }); }
       const id = 'c_' + rnd(16); const method = ['client_secret_post', 'client_secret_basic'].includes(m.token_endpoint_auth_method) ? m.token_endpoint_auth_method : 'none';
-      const c = { client_id: id, redirect_uris: uris, client_name: String(m.client_name || 'Claude').slice(0, 80), token_endpoint_auth_method: method, created: now(), usage_tracked: true };
+      const c = { client_id: id, redirect_uris: uris, client_name: String(m.client_name || 'Claude').slice(0, 80), token_endpoint_auth_method: method, created: now() };
       let secret; if (method !== 'none') { secret = rnd(); c.secret_hash = sha(secret); }
-      const candidate = structuredClone(db); candidate.clients[id] = c;
-      try { commit(candidate); } catch { return json(res, 503, { error: 'temporarily_unavailable' }); }
+      if (pendingClients.size >= PENDING_MAX) pendingClients.delete(pendingClients.keys().next().value);
+      pendingClients.set(id, c);
       return json(res, 201, { client_id: id, ...(secret ? { client_secret: secret, client_secret_expires_at: 0 } : {}), client_id_issued_at: c.created,
         redirect_uris: uris, client_name: c.client_name, token_endpoint_auth_method: method, grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] });
     }
@@ -344,26 +374,28 @@ createServer(async (req, res) => {
       // PKCE S256 obrigatório, code_challenge 43-128 chars base64url
       if (q.response_type !== 'code' || q.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(q.code_challenge || '')) return page(res, 400, '<h1>Pedido inválido (PKCE S256 obrigatório)</h1>');
       if ((q.state || '').length > 1024 || q.redirect_uri.length > 2048) return page(res, 400, '<h1>Pedido inválido</h1>');
-      const txn = signAuthz({ jti: rnd(16), client: { client_id: client.client_id, client_name: client.client_name, cimd: Boolean(client.cimd) }, q: {redirect_uri: q.redirect_uri, code_challenge: q.code_challenge, state: q.state}, exp: Date.now() + AUTHZ_TTL_MS });
+      const txn = signAuthz({ jti: rnd(16), client: { client_id: client.client_id, client_name: client.client_name, cimd: Boolean(client.cimd) }, reg: pendingClients.get(client.client_id), q: {redirect_uri: q.redirect_uri, code_challenge: q.code_challenge, state: q.state}, exp: Date.now() + AUTHZ_TTL_MS });
       return loginPage(res, txn, client, new URL(q.redirect_uri).host);
     }
     if (p === '/authorize' && req.method === 'POST') {
       if (!checkStorageHealth()) return page(res, 503, '<h1>Serviço indisponível</h1><p>Tente novamente em alguns instantes.</p>');
       const f = form(await readBody(req)); const t = verifyAuthz(f.txn || '');
       if (!t) return page(res, 400, '<h1>Sessão expirada</h1><p>Volte ao app e clique em conectar de novo.</p>');
-      // Cliente CIMD não persiste em db.clients; cliente registrado deve existir
-      if (!t.client.cimd && !db.clients[t.client.client_id]) return page(res, 400, '<h1>Cliente expirado</h1>');
-      const ip = ipOf(req);
-      if (limited(ip)) return page(res, 429, '<h1>Muitas tentativas</h1><p>Aguarde 15 minutos e tente de novo.</p>');
-      if (!checkPass(f.password)) { fails.get(ip).push(Date.now()); console.error(`login falhou ip=${ip}`); return loginPage(res, f.txn, t.client, new URL(t.q.redirect_uri).host, 'Senha incorreta.'); }
+      // Cliente CIMD não persiste em db.clients; cliente registrado deve existir no estado ou vir assinado no bilhete (cadastro novo)
+      const novo = !t.client.cimd && !Object.hasOwn(db.clients, t.client.client_id);
+      if (novo && !t.reg) return page(res, 400, '<h1>Cliente expirado</h1>');
+      const ip = ipOf(req), dev = deviceOf(req), key = dev ? `dev:${dev}` : ip;
+      if (limited(key)) return page(res, 429, '<h1>Muitas tentativas</h1><p>Aguarde de 15 minutos a 1 hora e tente de novo.</p>');
+      if (!checkPass(f.password)) { fails.set(key, [...(fails.get(key) || []), Date.now()]); console.error(`login falhou ip=${ip}`); return loginPage(res, f.txn, t.client, new URL(t.q.redirect_uri).host, 'Senha incorreta.'); }
       // Uso único: conferido e gravado sem await entre os dois passos (o Node não intercala outra requisição aqui).
       const agora = Date.now(); for (const [k, e] of usedAuthz) if (e <= agora) usedAuthz.delete(k);
       if (usedAuthz.has(t.jti)) return page(res, 400, '<h1>Pedido já usado</h1><p>Volte ao app e clique em conectar de novo.</p>');
+      if (novo) { const candidate = structuredClone(db); candidate.clients[t.client.client_id] = t.reg; commit(candidate); pendingClients.delete(t.client.client_id); }
       usedAuthz.set(t.jti, t.exp); const code = rnd();
       codes.set(code, { client_id: t.client.client_id, redirect_uri: t.q.redirect_uri, challenge: t.q.code_challenge, exp: Date.now() + CODE_TTL * 1000 });
       console.error(`autorizado client=${t.client.client_id} ip=${ip}`);
       const back = new URL(t.q.redirect_uri); back.searchParams.set('code', code); if (t.q.state) back.searchParams.set('state', t.q.state); back.searchParams.set('iss', PUBLIC);
-      res.writeHead(302, { Location: back.href, 'Cache-Control': 'no-store' }); return res.end();
+      res.writeHead(302, { Location: back.href, 'Cache-Control': 'no-store', 'Set-Cookie': deviceCookie(dev || rnd(16)) }); return res.end();
     }
     if (p === '/token' && req.method === 'POST') {
       if (!checkStorageHealth()) return json(res, 503, { error: 'temporarily_unavailable', error_description: 'armazenamento indisponível' });
@@ -384,12 +416,13 @@ createServer(async (req, res) => {
         // Replay depois do vencimento: o refresh usado virou lápide; revoga a família enquanto algum access dela vale.
         if (!r) {
           const tb = db.tombstones?.[h];
-          if (tb && tb.exp > t) { const candidate = structuredClone(db); revokeFamily(candidate, tb.family, tb.client_id); commit(candidate); console.error(`replay após vencimento: família revogada client=${tb.client_id}`); }
+          if (tb && tb.exp > t && tb.client_id === client.client_id) { revokeNow(tb.family, tb.client_id); console.error(`replay após vencimento: família revogada client=${tb.client_id}`); }
           return json(res, 400, { error: 'invalid_grant' });
         }
-        // Replay de refresh já usado: revoga a família (mesmo vencido ou de outro cliente) e os access legados do cliente.
-        if (r.used) { const candidate = structuredClone(db); revokeFamily(candidate, r.family, r.client_id); commit(candidate); console.error(`replay: família revogada client=${r.client_id}`); return json(res, 400, { error: 'invalid_grant' }); }
-        if (r.exp <= t || r.client_id !== client.client_id) return json(res, 400, { error: 'invalid_grant' });
+        // Replay de refresh já usado: revoga a família (mesmo vencido) e os access legados. Só o cliente dono do token dispara.
+        if (r.client_id !== client.client_id) return json(res, 400, { error: 'invalid_grant' });
+        if (r.used) { revokeNow(r.family, r.client_id); console.error(`replay: família revogada client=${r.client_id}`); return json(res, 400, { error: 'invalid_grant' }); }
+        if (r.exp <= t) return json(res, 400, { error: 'invalid_grant' });
         // Refresh legado (sem first_token_at próprio) não tem marco confiável do primeiro login: exige reconexão.
         // O first_token_at do cliente não serve, porque pode ter sido gravado na primeira renovação depois do deploy.
         const first = r.first_token_at;
@@ -415,4 +448,4 @@ createServer(async (req, res) => {
 }).listen(Number(env.PORT || 3000), '0.0.0.0', () => { console.error('MCP OAuth no ar; ferramentas desativadas: ' + (DISABLED.join(',') || 'nenhuma')); iniciarMonitor(config); });
 
 // Limpeza de codes e bilhetes usados expirados
-setInterval(() => { const t = Date.now(); for (const [k, v] of codes) if (v.exp <= t) codes.delete(k); for (const [k, e] of usedAuthz) if (e <= t) usedAuthz.delete(k); }, 60e3).unref();
+setInterval(() => { pruneFails(); const t = Date.now(); for (const [k, v] of codes) if (v.exp <= t) codes.delete(k); for (const [k, e] of usedAuthz) if (e <= t) usedAuthz.delete(k); }, 60e3).unref();
