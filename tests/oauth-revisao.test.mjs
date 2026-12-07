@@ -19,12 +19,13 @@ const enviar = (base, txn, password = 'senha-conector', headers = {}) => fetch(`
   headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers }, body: new URLSearchParams({ txn, password }).toString() });
 const renovar = (base, client_id, refresh_token, extra = {}) => postForm(`${base}/token`, { grant_type: 'refresh_token', client_id, refresh_token, ...extra });
 
-test('flood de 2.100 cadastros: nada vai ao disco, o formulário aberto conclui e cadastro novo continua possível', async t => {
-  const run = runDir(t); const { base } = await start(t, run);
+test('flood que lota a fila de cadastros: nada vai ao disco, o formulário aberto conclui e cadastro novo continua possível', async t => {
+  const run = runDir(t); const { base } = await start(t, run, { PENDING_CLIENTS_MAX: '100' });
   const dono = await registrar(base, [CLAUDE_CB], { token_endpoint_auth_method: 'client_secret_post' });
-  const form = await abrir(base, dono.client_id);
-  for (let i = 0; i < 2100; i += 100) await Promise.all(Array.from({ length: 100 }, () => registrar(base)));
+  const form = await abrir(base, dono.client_id), semForm = await registrar(base);
+  for (let i = 0; i < 300; i += 100) await Promise.all(Array.from({ length: 100 }, () => registrar(base)));
   assert.equal(existsSync(join(run, 'state.json')), false, 'cadastro sem login não grava');
+  assert.equal((await abrir(base, semForm.client_id)).status, 400, 'a fila de fato girou');
   const r = await enviar(base, form.txn); assert.equal(r.status, 302);
   const troca = { grant_type: 'authorization_code', code: new URL(r.headers.get('location')).searchParams.get('code'), redirect_uri: CLAUDE_CB, client_id: dono.client_id, code_verifier: form.verifier };
   assert.equal((await postForm(`${base}/token`, troca)).status, 401, 'o secret continua exigido');
@@ -107,4 +108,17 @@ test('estado no formato da 0.8.0: access atual vale, refresh pede reconexão e o
   assert.equal(await mcpStatus(base, at), 200);
   assert.equal((await (await renovar(base, 'c_velho', rt)).json()).error_description, 'reauth_required');
   assert.equal((await enviar(base, (await abrir(base, 'c_velho')).txn)).status, 302);
+});
+
+test('gravação pendente não sobrescreve um estado restaurado por fora', async t => {
+  const run = runDir(t), file = join(run, 'state.json'); const { base } = await start(t, run); const a = await conectar(base), b = await conectar(base);
+  await renovar(base, a.client_id, a.refresh_token);
+  mkdirSync(`${file}.tmp`); assert.equal((await renovar(base, a.client_id, a.refresh_token)).status, 503);
+  const s = JSON.parse(readFileSync(file)); delete s.access[sha(b.access_token)]; s.marca = 1; writeFileSync(`${file}.n`, JSON.stringify(s)); renameSync(`${file}.n`, file);
+  rmdirSync(`${file}.tmp`);
+  // Sem nenhuma requisição no meio: quem encontra o arquivo novo é o timer de 5 s.
+  await new Promise(r => setTimeout(r, 6000));
+  const f = JSON.parse(readFileSync(file)); assert.equal(f.marca, 1); assert.equal(f.access[sha(b.access_token)], undefined);
+  assert.ok(!Object.values(f.access).some(v => v.client_id === a.client_id), 'revogação reaplicada sobre o estado restaurado');
+  assert.equal((await fetch(`${base}/healthz`)).status, 200);
 });

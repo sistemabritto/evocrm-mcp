@@ -93,7 +93,9 @@ try {
 }
 catch { storageHealthy = false; reloadRequired = true; console.error('OAuth: estado ilegível; registros desabilitados'); }
 // Commit candidate before replacing live state: write/rename failure keeps in-memory state unchanged.
-const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unavailable');
+// Se o arquivo foi trocado por fora depois que o candidato foi montado, aborta: o conteúdo novo não é sobrescrito por um estado velho.
+const commit = candidate => { const sig = stateSig; if (!checkStorageHealth() || sig !== stateSig) throw Error('state_unavailable');
+  let durable = true;
   pruneInto(candidate, now());
   try {
     // Serializar codes e txns para objetos plain
@@ -106,14 +108,14 @@ const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unav
     try { const buf = Buffer.from(JSON.stringify(toSave)); for (let o = 0; o < buf.length;) o += writeSync(fd, buf, o); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(STATE + '.tmp', STATE);
     db = candidate; stateSig = sigOf();
-    // Depois do rename a troca já vale: falha no fsync da pasta só é registrada (recusar aqui faria a nova tentativa parecer replay).
-    try { const dir = openSync(dirname(STATE), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); } } catch { console.error('OAuth: fsync da pasta falhou'); }
-    writeHealthy = true;
+    // Depois do rename a troca já vale (recusar aqui faria a nova tentativa parecer replay). Se o fsync da pasta falhar, o /healthz dá 503 e a gravação é refeita a cada 5 s.
+    try { const dir = openSync(dirname(STATE), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); } } catch { durable = false; console.error('OAuth: fsync da pasta falhou'); }
+    writeHealthy = durable;
   }
   catch (e) { writeHealthy = false; console.error('OAuth: falha persistência'); throw Error('state_unavailable'); } };
 // Replay confirmado: a família sai da memória mesmo se a gravação falhar (a próxima gravação persiste a revogação).
 const revokeNow = (family, client_id) => { const candidate = structuredClone(db); revokeFamily(candidate, family, client_id); revoked.set(family, client_id);
-  try { commit(candidate); } catch (e) { db = candidate; throw e; } };
+  try { commit(candidate); } catch (e) { revokeFamily(db, family, client_id); writeHealthy = false; throw e; } };
 
 // Maps globais para codes e txns (carregados do state se existirem)
 const codes = (db.codes instanceof Map) ? db.codes :
@@ -183,7 +185,7 @@ async function fetchCimd(id) {
 }
 // Cadastros DCR ainda sem login ficam só em memória (o mais antigo sai quando lota) e vão ao disco depois da senha correta.
 // O bilhete do /authorize leva o cadastro assinado: depois que o formulário abre, um flood no /register não derruba o login.
-const PENDING_MAX = 2000;
+const PENDING_MAX = ttl(env.PENDING_CLIENTS_MAX, 20000, 10, 20000);
 const pendingClients = new Map();
 async function getClient(id) {
   if (Object.hasOwn(db.clients, id)) return Array.isArray(db.clients[id].redirect_uris) ? db.clients[id] : null;
@@ -330,7 +332,7 @@ function pruneExpired() {
 }
 
 // Gravação falhou: tenta de novo a cada 5 s, para persistir revogação pendente e o /healthz voltar sozinho.
-setInterval(() => { if (!writeHealthy) try { commit(structuredClone(db)); } catch { } }, 5e3).unref();
+setInterval(() => { if (!writeHealthy && checkStorageHealth()) try { commit(structuredClone(db)); } catch { } }, 5e3).unref();
 // Limpeza periódica + limpeza inicial
 setInterval(() => { try { pruneExpired(); } catch { } }, 60e3).unref();
 // Limpeza inicial: não lançar erro se storage indisponível, apenas pular
@@ -361,7 +363,7 @@ createServer(async (req, res) => {
       let m; try { m = JSON.parse((await readBody(req)).toString('utf8')); } catch { return json(res, 400, { error: 'invalid_client_metadata' }); }
       // Loopback só é válido para CIMD (Claude Code) que não usa /register; rejeitar loopback aqui
       const uris = (Array.isArray(m.redirect_uris) ? m.redirect_uris : []).filter(u => typeof u === 'string' && okRedirect(u) && !isLoopback(new URL(u))).slice(0, 10);
-      if (!uris.length) return json(res, 400, { error: 'invalid_redirect_uri', error_description: 'Somente callbacks do Claude (web/desktop) e ChatGPT/Codex são aceitos.' });
+      if (!uris.length || uris.join('').length > 1024) return json(res, 400, { error: 'invalid_redirect_uri', error_description: 'Somente callbacks do Claude (web/desktop) e ChatGPT/Codex são aceitos.' });
       const id = 'c_' + rnd(16); const method = ['client_secret_post', 'client_secret_basic'].includes(m.token_endpoint_auth_method) ? m.token_endpoint_auth_method : 'none';
       const c = { client_id: id, redirect_uris: uris, client_name: String(m.client_name || 'Claude').slice(0, 80), token_endpoint_auth_method: method, created: now() };
       let secret; if (method !== 'none') { secret = rnd(); c.secret_hash = sha(secret); }
