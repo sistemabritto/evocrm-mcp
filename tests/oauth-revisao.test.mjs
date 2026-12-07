@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runDir, start, conectar, postForm, mcpStatus, sha, CLAUDE_CB } from './oauth-harness.mjs';
 
@@ -77,6 +77,16 @@ test('replay sem conseguir gravar: 503, mas o access da família cai na hora e n
   assert.equal((await fetch(`${base}/healthz`)).status, 503);
   renameSync(file, `${file}.x`); assert.equal(await mcpStatus(base, novo.access_token), 503); renameSync(`${file}.x`, file);
   assert.equal(await mcpStatus(base, novo.access_token), 401, 'recarregado do disco, continua revogado');
+  rmdirSync(`${file}.tmp`);
+  for (let i = 0; i < 80 && (await fetch(`${base}/healthz`)).status !== 200; i++) await new Promise(r => setTimeout(r, 100));
+  assert.equal((await fetch(`${base}/healthz`)).status, 200, 'gravação volta sozinha');
+  assert.equal(JSON.parse(readFileSync(file)).access[sha(novo.access_token)], undefined, 'revogação pendente foi ao disco');
+});
+
+test('estado válido trocado por fora passa a valer sem reiniciar', async t => {
+  const run = runDir(t), file = join(run, 'state.json'); const { base } = await start(t, run); const a = await conectar(base);
+  const s = JSON.parse(readFileSync(file)); s.access = {}; writeFileSync(`${file}.n`, JSON.stringify(s)); renameSync(`${file}.n`, file);
+  assert.equal(await mcpStatus(base, a.access_token), 401);
 });
 
 test('estado que some ou corrompe depois de carregado: 503; volta sozinho quando o arquivo volta', async t => {

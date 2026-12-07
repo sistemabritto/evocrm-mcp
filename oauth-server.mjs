@@ -106,7 +106,8 @@ const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unav
     try { const buf = Buffer.from(JSON.stringify(toSave)); for (let o = 0; o < buf.length;) o += writeSync(fd, buf, o); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(STATE + '.tmp', STATE);
     db = candidate; stateSig = sigOf();
-    const dir = openSync(dirname(STATE), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); }
+    // Depois do rename a troca já vale: falha no fsync da pasta só é registrada (recusar aqui faria a nova tentativa parecer replay).
+    try { const dir = openSync(dirname(STATE), 'r'); try { fsyncSync(dir); } finally { closeSync(dir); } } catch { console.error('OAuth: fsync da pasta falhou'); }
     writeHealthy = true;
   }
   catch (e) { writeHealthy = false; console.error('OAuth: falha persistência'); throw Error('state_unavailable'); } };
@@ -267,7 +268,8 @@ function checkStorageHealth() {
       const content = readFileSync(STATE, 'utf8');
       const state = JSON.parse(content);
       validateState(state);
-      if (reloadRequired) { db = state; db.tombstones ??= {}; delete db.codes; delete db.txns; for (const [f, c] of revoked) revokeFamily(db, f, c); reloadRequired = false; }
+      // Arquivo trocado por fora (restauração, revogação manual) ou recuperado: passa a valer, com as revogações deste processo reaplicadas.
+      { db = state; db.tombstones ??= {}; delete db.codes; delete db.txns; for (const [f, c] of revoked) revokeFamily(db, f, c); reloadRequired = false; }
       stateSig = sig;
     }
     storageHealthy = true; return true;
@@ -327,6 +329,8 @@ function pruneExpired() {
   if (changed) commit(candidate);
 }
 
+// Gravação falhou: tenta de novo a cada 5 s, para persistir revogação pendente e o /healthz voltar sozinho.
+setInterval(() => { if (!writeHealthy) try { commit(structuredClone(db)); } catch { } }, 5e3).unref();
 // Limpeza periódica + limpeza inicial
 setInterval(() => { try { pruneExpired(); } catch { } }, 60e3).unref();
 // Limpeza inicial: não lançar erro se storage indisponível, apenas pular
