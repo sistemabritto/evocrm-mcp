@@ -1,7 +1,7 @@
 // OAuth 2.1 (DCR + CIMD + PKCE S256) front for evocrm-mcp, for Claude custom connectors.
 // Single-owner login: one connector password (scrypt hash in env). Tokens are opaque, stored hashed.
 import { createServer } from 'node:http';
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, existsSync, copyFileSync, mkdirSync } from 'node:fs';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { SUPPORTED_PROTOCOL_VERSIONS, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ListPromptsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -78,9 +78,8 @@ try {
     const loaded = JSON.parse(readFileSync(STATE, 'utf8'));
     validateState(loaded);
     db = { ...db, ...loaded }; db.tombstones ??= {};
-    // Converter codes e txns de objeto para Map se existirem no state
+    // Converter codes de objeto para Map se existirem no state
     if (loaded.codes && typeof loaded.codes === 'object') db.codes = new Map(Object.entries(loaded.codes));
-    if (loaded.txns && typeof loaded.txns === 'object') db.txns = new Map(Object.entries(loaded.txns));
   }
 }
 catch { storageHealthy = false; reloadRequired = true; console.error('OAuth: estado ilegível; registros desabilitados'); }
@@ -91,8 +90,7 @@ const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unav
     // Serializar codes e txns para objetos plain
     const toSave = {
       ...candidate,
-      codes: candidate.codes instanceof Map ? Object.fromEntries(candidate.codes) : candidate.codes,
-      txns: candidate.txns instanceof Map ? Object.fromEntries(candidate.txns) : candidate.txns
+      codes: candidate.codes instanceof Map ? Object.fromEntries(candidate.codes) : candidate.codes
     };
     writeFileSync(STATE + '.tmp', JSON.stringify(toSave), { mode: 0o600 });
     renameSync(STATE + '.tmp', STATE);
@@ -103,8 +101,27 @@ const commit = candidate => { if (!checkStorageHealth()) throw Error('state_unav
 // Maps globais para codes e txns (carregados do state se existirem)
 const codes = (db.codes instanceof Map) ? db.codes :
   (db.codes && typeof db.codes === 'object' && !Array.isArray(db.codes)) ? new Map(Object.entries(db.codes)) : new Map();
-const txns = (db.txns instanceof Map) ? db.txns :
-  (db.txns && typeof db.txns === 'object' && !Array.isArray(db.txns)) ? new Map(Object.entries(db.txns)) : new Map();
+// /authorize sem estado antes da senha. O txn do formulário é um bilhete assinado (HMAC-SHA256 com chave aleatória deste
+// processo) com client_id, redirect_uri, code_challenge, state, exp e um id único (jti). O GET não guarda nada: GETs anônimos,
+// do mesmo client_id ou não, não lotam nem deslocam nada. Uso único: o jti só é gravado DEPOIS da senha correta (usedAuthz,
+// até o fim da validade do bilhete); o mesmo bilhete não emite um segundo código. Reiniciar troca a chave e invalida os
+// formulários abertos (a pessoa clica em conectar de novo). Pedidos pendentes antigos do estado (db.txns) são descartados.
+const AUTHZ_KEY = randomBytes(32);
+const AUTHZ_TTL_MS = ttl(env.AUTHZ_TXN_TTL_SECONDS, 600, 1, 600) * 1000;   // padrão e máximo: 10 min
+const usedAuthz = new Map();                                              // jti -> exp; só após senha correta
+const authzMac = payload => createHmac('sha256', AUTHZ_KEY).update(`evo-authz-v1.${payload}`).digest();
+const signAuthz = value => { const p = Buffer.from(JSON.stringify(value)).toString('base64url'); return `${p}.${authzMac(p).toString('base64url')}`; };
+const verifyAuthz = token => {
+  if (typeof token !== 'string' || token.length > 8192) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(parts[0]) || !/^[A-Za-z0-9_-]{43}$/.test(parts[1])) return null;
+  const given = Buffer.from(parts[1], 'base64url'); const want = authzMac(parts[0]);
+  if (given.length !== want.length || !timingSafeEqual(given, want)) return null;
+  let v; try { v = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')); } catch { return null; }
+  if (!v || typeof v.jti !== 'string' || !Number.isFinite(v.exp) || v.exp <= Date.now() || !v.client || typeof v.client.client_id !== 'string' ||
+      !v.q || typeof v.q.redirect_uri !== 'string' || typeof v.q.code_challenge !== 'string') return null;
+  return v;
+};
 const fails = new Map();
 
 // Limpar db.codes e db.txns pois agora usamos os Maps globais
@@ -114,6 +131,7 @@ delete db.txns;
 // Callbacks aceitos: APENAS ChatGPT, Claude (web/desktop), CIMD oficial do Claude Code (loopback só para este).
 const EXACT_REDIRECTS = new Set([
   'https://claude.ai/api/mcp/auth_callback',      // Claude web/desktop/mobile
+  'https://claude.com/api/mcp/auth_callback',     // Claude (domínio novo; aceito na 0.8.0 em produção)
   'https://chatgpt.com/connector_platform_oauth_redirect', // ChatGPT platform
 ]);
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
@@ -156,7 +174,7 @@ const checkPass = p => { const [s, h] = PASS_HASH.split(':'); const d = scryptSy
 const json = (res, status, obj, extra = {}) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extra }); res.end(JSON.stringify(obj)); };
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const page = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai https://chatgpt.com http://localhost:* http://127.0.0.1:* http://[::1]:*; frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+  'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai https://claude.com https://chatgpt.com http://localhost:* http://127.0.0.1:* http://[::1]:*; frame-ancestors 'none'", 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
   res.end(`<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(ORG)} — CRM</title>
 <style>body{font-family:system-ui,sans-serif;background:#f4f1ea;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}main{background:#fff;padding:28px;border-radius:12px;max-width:380px;width:90%;box-shadow:0 4px 20px #0002}h1{font-size:20px;margin:0 0 8px;color:#1f2a44}p{color:#444;font-size:14px}input{width:100%;box-sizing:border-box;padding:12px;font-size:16px;border:1px solid #bbb;border-radius:8px;margin:8px 0 14px}button{width:100%;padding:12px;font-size:16px;background:#1f2a44;color:#fff;border:0;border-radius:8px;cursor:pointer}.e{color:#b00020}</style></head><body><main>${body}</main></body></html>`); };
 
@@ -218,7 +236,7 @@ function checkStorageHealth() {
   }
 }
 
-const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://chatgpt.com']);
+const ALLOWED_ORIGINS = new Set(['https://claude.ai', 'https://claude.com', 'https://chatgpt.com']);
 async function handleMcp(req, res) {
   if (!checkStorageHealth()) return json(res, 503, { error: 'temporarily_unavailable', error_description: 'armazenamento indisponível' });
   if (req.headers.origin && !ALLOWED_ORIGINS.has(req.headers.origin)) return json(res, 403, { error: 'Origem não autorizada.' });
@@ -325,22 +343,23 @@ createServer(async (req, res) => {
       if (!q.redirect_uri || !okRedirect(q.redirect_uri) || (isLoopback(new URL(q.redirect_uri)) && (!client.cimd || q.client_id !== 'https://claude.ai/oauth/claude-code-client-metadata')) || !redirectMatches(client.redirect_uris, q.redirect_uri)) return page(res, 400, '<h1>Endereço de retorno inválido</h1>');
       // PKCE S256 obrigatório, code_challenge 43-128 chars base64url
       if (q.response_type !== 'code' || q.code_challenge_method !== 'S256' || !/^[A-Za-z0-9_-]{43,128}$/.test(q.code_challenge || '')) return page(res, 400, '<h1>Pedido inválido (PKCE S256 obrigatório)</h1>');
-      for (const [id, pending] of txns) if (pending.exp <= Date.now()) txns.delete(id);
-      if (txns.size >= 500) return page(res, 503, '<h1>Muitos pedidos pendentes</h1>');
       if ((q.state || '').length > 1024 || q.redirect_uri.length > 2048) return page(res, 400, '<h1>Pedido inválido</h1>');
-      const txn = rnd(); txns.set(txn, { client: { client_id: client.client_id, client_name: client.client_name, cimd: client.cimd }, q: {redirect_uri: q.redirect_uri, code_challenge: q.code_challenge, state: q.state}, exp: Date.now() + 10 * 60e3 });
+      const txn = signAuthz({ jti: rnd(16), client: { client_id: client.client_id, client_name: client.client_name, cimd: Boolean(client.cimd) }, q: {redirect_uri: q.redirect_uri, code_challenge: q.code_challenge, state: q.state}, exp: Date.now() + AUTHZ_TTL_MS });
       return loginPage(res, txn, client, new URL(q.redirect_uri).host);
     }
     if (p === '/authorize' && req.method === 'POST') {
       if (!checkStorageHealth()) return page(res, 503, '<h1>Serviço indisponível</h1><p>Tente novamente em alguns instantes.</p>');
-      const f = form(await readBody(req)); const t = txns.get(f.txn || '');
-      if (!t || t.exp < Date.now()) return page(res, 400, '<h1>Sessão expirada</h1><p>Volte ao app e clique em conectar de novo.</p>');
+      const f = form(await readBody(req)); const t = verifyAuthz(f.txn || '');
+      if (!t) return page(res, 400, '<h1>Sessão expirada</h1><p>Volte ao app e clique em conectar de novo.</p>');
       // Cliente CIMD não persiste em db.clients; cliente registrado deve existir
       if (!t.client.cimd && !db.clients[t.client.client_id]) return page(res, 400, '<h1>Cliente expirado</h1>');
       const ip = ipOf(req);
       if (limited(ip)) return page(res, 429, '<h1>Muitas tentativas</h1><p>Aguarde 15 minutos e tente de novo.</p>');
       if (!checkPass(f.password)) { fails.get(ip).push(Date.now()); console.error(`login falhou ip=${ip}`); return loginPage(res, f.txn, t.client, new URL(t.q.redirect_uri).host, 'Senha incorreta.'); }
-      txns.delete(f.txn); const code = rnd();
+      // Uso único: conferido e gravado sem await entre os dois passos (o Node não intercala outra requisição aqui).
+      const agora = Date.now(); for (const [k, e] of usedAuthz) if (e <= agora) usedAuthz.delete(k);
+      if (usedAuthz.has(t.jti)) return page(res, 400, '<h1>Pedido já usado</h1><p>Volte ao app e clique em conectar de novo.</p>');
+      usedAuthz.set(t.jti, t.exp); const code = rnd();
       codes.set(code, { client_id: t.client.client_id, redirect_uri: t.q.redirect_uri, challenge: t.q.code_challenge, exp: Date.now() + CODE_TTL * 1000 });
       console.error(`autorizado client=${t.client.client_id} ip=${ip}`);
       const back = new URL(t.q.redirect_uri); back.searchParams.set('code', code); if (t.q.state) back.searchParams.set('state', t.q.state); back.searchParams.set('iss', PUBLIC);
@@ -395,5 +414,5 @@ createServer(async (req, res) => {
   }
 }).listen(Number(env.PORT || 3000), '0.0.0.0', () => { console.error('MCP OAuth no ar; ferramentas desativadas: ' + (DISABLED.join(',') || 'nenhuma')); iniciarMonitor(config); });
 
-// Limpeza de codes/txns expirados
-setInterval(() => { const t = Date.now(); for (const [k, v] of codes) if (v.exp <= t) codes.delete(k); for (const [k, v] of txns) if (v.exp <= t) txns.delete(k); }, 60e3).unref();
+// Limpeza de codes e bilhetes usados expirados
+setInterval(() => { const t = Date.now(); for (const [k, v] of codes) if (v.exp <= t) codes.delete(k); for (const [k, e] of usedAuthz) if (e <= t) usedAuthz.delete(k); }, 60e3).unref();
