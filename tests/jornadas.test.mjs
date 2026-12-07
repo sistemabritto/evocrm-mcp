@@ -50,3 +50,18 @@ test('campanhas: envio e retomada são destrutivos; corpo em camelCase', async (
   await t.campaign_template_add({ campaign_id: UUID, message_template_id: UUID, variant: 'B' });
   assert.deepEqual(crm.calls.at(-1), { method: 'POST', path: `/campaigns/${UUID}/templates`, query: {}, body: { messageTemplateId: UUID, variant: 'B' } });
 });
+
+test('campanhas: execute, schedule e resume recusam confirmação ausente ou false antes da API', async () => {
+  const t = {}; const crm = fakeCrm();
+  registerCampanhas((n, d, s, w, run) => { t[n] = run; }, crm);
+
+  for (const input of [undefined, false]) {
+    await assert.rejects(() => t.campaign_execute({ campaign_id: UUID, ...(input === undefined ? {} : { usuario_confirmou: input }) }),
+      /usuario_confirmou/);
+    await assert.rejects(() => t.campaign_schedule({ campaign_id: UUID, schedule_to: '2026-12-01T09:00:00-03:00', ...(input === undefined ? {} : { usuario_confirmou: input }) }),
+      /usuario_confirmou/);
+    await assert.rejects(() => t.campaign_resume({ campaign_id: UUID, ...(input === undefined ? {} : { usuario_confirmou: input }) }),
+      /usuario_confirmou/);
+    assert.equal(crm.calls.length, 0, 'nenhuma chamada upstream pode ocorrer sem confirmação explícita');
+  }
+});
