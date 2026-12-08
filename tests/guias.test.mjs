@@ -36,6 +36,18 @@ test('guias: toda ferramenta citada existe no servidor completo', async t => {
   }
 });
 
+test('guias: nenhuma escrita aparece antes de pedir o sim', async t => {
+  const client = await connect(t, true);
+  const escrita = new Set((await client.listTools()).tools.filter(x => !x.annotations.readOnlyHint).map(x => x.name));
+  for (const g of GUIAS) {
+    const corpo = g.texto.split('Regras que valem')[0];
+    const primeira = [...corpo.matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)].find(m => escrita.has(m[0]));
+    if (!primeira) continue;
+    const antes = corpo.slice(0, primeira.index);
+    assert.match(antes, /espere o sim|com o sim do usuário/, `${g.nome}: ${primeira[0]} aparece antes do pedido de confirmação`);
+  }
+});
+
 test('guias: lista e leitura; Jornada só aparece com o módulo ligado', async t => {
   const sem = await connect(t, false);
   const lista = parsed(await sem.callTool({ name: 'guias_listar', arguments: {} })).guias.map(g => g.nome);
