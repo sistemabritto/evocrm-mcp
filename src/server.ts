@@ -20,6 +20,7 @@ import { registerJornadas } from './tools/jornadas.js';
 import { registerCampanhas } from './tools/campanhas.js';
 import { registerEquipe, registerEquipeAgente } from './tools/equipe.js';
 import { registerJuridico, registerJuridicoAgente } from './tools/juridico.js';
+import { registerGuias } from './tools/guias.js';
 import { legalSettings } from './legal/state.js';
 
 const recoveryTools: Record<string, string[]> = {
@@ -67,7 +68,8 @@ export function createMcpServer(config: Config, scope: Scope = config.scope, crm
       'Mantenha o limite constante ao avançar páginas. Listas locais recortam a resposta completa do upstream. ' +
       '/agents lista agentes de IA, não atendentes humanos. Preserve campos existentes antes de substituir objetos. ' +
       'WhatsApp oficial (WhatsApp Cloud): texto livre só até 24 h após a última mensagem do cliente (conversation_reply_window); fora disso, só modelo APPROVED (template_send). ' +
-      'Modelos novos vão para aprovação da Meta; consulte o status com message_templates_sync. Nunca envie a lead real sem confirmação explícita do usuário.',
+      'Modelos novos vão para aprovação da Meta; consulte o status com message_templates_sync. Nunca envie a lead real sem confirmação explícita do usuário. ' +
+      'Para tarefas comuns (montar funil, recuperar lead parado, resumo do dia, criar Jornada, configurar agente SDR), veja guias_listar e leia o guia com guia_ler antes de agir.',
   });
   const register: Register = (name, description, schema, write, run, destructive = false) => {
     if (scope === 'read' && write) return;
@@ -103,5 +105,6 @@ export function createMcpServer(config: Config, scope: Scope = config.scope, crm
   if (process.env.TRACKING_ENABLED === 'true') registerTrafego(register, crm);
   // Módulo opcional: Jornadas e Segmentos (CRMs com o motor Evo Flow ligado).
   if (process.env.JORNADAS_ENABLED === 'true') { registerJornadas(register, crm); registerCampanhas(register, crm); }
+  registerGuias(register, { jornadas: process.env.JORNADAS_ENABLED === 'true' });
   return server;
 }
