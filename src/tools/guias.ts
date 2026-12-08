@@ -44,6 +44,8 @@ export const GUIAS: Guia[] = [
 7. **Depois do sim:**
    - **Funil novo:** pipeline_create com as etapas ativas, na ordem, sem Ganho e Perdido.
    - **Ajuste de funil existente:** nunca crie outro. Use pipeline_update (nome, descrição, campos), pipeline_stage_update (renomear ou mudar o tipo) e pipeline_stage_create (etapa que falta).
+     - Campos: card_fields substitui a lista inteira. Leia os campos atuais com pipeline_get, mostre a lista completa resultante no passo 6 e envie a lista completa, nunca só o campo novo.
+     - Etapa nova: pipeline_stage_create sempre coloca no fim, e não há como reordenar por aqui. Se a etapa aprovada precisa ficar no meio, avise antes do sim e proponha renomear etapas existentes ou ajustar a ordem na tela do CRM.
    - Nos dois casos, pipeline_get: se Ganho e Perdido não existirem, crie com pipeline_stage_create (stage_type completed e cancelled); se existirem como ativas, ajuste o tipo com pipeline_stage_update, sem duplicar.
    - Por fim, label_create para as etiquetas aprovadas.
 8. **Confira:** pipeline_get e mostre o funil criado.
