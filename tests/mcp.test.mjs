@@ -26,7 +26,7 @@ const writes = ['contact_create', 'contact_update', 'contact_note_add', 'message
   'message_template_create', 'message_templates_sync', 'message_template_delete', 'template_send', 'conversation_start_with_template'];
 const reads = ['contacts_list', 'contacts_search', 'contact_get', 'conversations_list', 'conversation_get', 'messages_list',
   'pipelines_list', 'pipeline_get', 'pipeline_items_list', 'tasks_list', 'inboxes_list', 'agents_list',
-  'labels_list', 'custom_attributes_list', 'message_templates_list', 'message_template_get', 'conversation_reply_window'];
+  'labels_list', 'custom_attributes_list', 'message_templates_list', 'message_template_get', 'conversation_reply_window', 'guias_listar', 'guia_ler'];
 const json = data => Response.json({ success: true, data });
 const parsed = result => JSON.parse(result.content[0].text);
 

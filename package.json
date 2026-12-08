@@ -1,6 +1,6 @@
 {
   "name": "evocrm-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Servidor MCP em TypeScript para a API REST do Evo AI CRM Community",
   "type": "module",
   "private": true,

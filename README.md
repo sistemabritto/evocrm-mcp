@@ -4,6 +4,12 @@ Servidor [MCP](https://modelcontextprotocol.io/) em TypeScript para conectar ass
 
 O alvo é a API da branch `main` do upstream [evolution-foundation/evo-ai-crm-community](https://github.com/evolution-foundation/evo-ai-crm-community), inspecionada em 23/10/2026 no commit **`30fcb61dd824aa5b74e01467001f58cc90c2281f`**. Os contratos foram conferidos em [config/routes.rb](https://github.com/evolution-foundation/evo-ai-crm-community/blob/30fcb61dd824aa5b74e01467001f58cc90c2281f/config/routes.rb) e [app/controllers/api/v1](https://github.com/evolution-foundation/evo-ai-crm-community/tree/30fcb61dd824aa5b74e01467001f58cc90c2281f/app/controllers/api/v1), com apoio dos helpers, serializers e finders desse mesmo commit. Não depende de endpoints exclusivos de forks. O client Python `int-evo-crm` serviu apenas de referência auxiliar de payloads.
 
+## Novidades da 1.1.0: guias
+
+- `guias_listar` e `guia_ler`: roteiros passo a passo que a IA lê antes de tarefas comuns. Funcionam no Claude, no ChatGPT e no Codex, porque são ferramentas.
+- Guias: `montar_funil`, `recuperar_lead_parado`, `resumo_do_dia`, `configurar_agente_sdr` e, com `JORNADAS_ENABLED=true`, `criar_jornada`.
+- Os guias só citam ferramentas que existem no servidor (o teste `guias.test.mjs` confere) e pedem confirmação antes de qualquer escrita ou envio.
+
 ## Novidades da 0.3.x a 0.6.x
 
 - **Administração do CRM**: criar e editar funis (etapas e campos dos cards), etapas, campos dos cards, tarefas (editar, cancelar, reabrir), etiquetas e campos personalizados de contato/conversa.
