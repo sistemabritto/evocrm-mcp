@@ -29,7 +29,7 @@ export const GUIAS: Guia[] = [
     nome: 'montar_funil',
     titulo: 'Montar um funil de vendas do zero',
     quando_usar: 'O usuário quer organizar os leads em etapas, criar ou refazer um funil (pipeline).',
-    ferramentas: ['pipelines_list', 'pipeline_get', 'pipeline_create', 'pipeline_stage_create', 'pipeline_stage_update', 'labels_list', 'label_create', 'custom_attributes_list'],
+    ferramentas: ['pipelines_list', 'pipeline_get', 'pipeline_create', 'pipeline_update', 'pipeline_stage_create', 'pipeline_stage_update', 'labels_list', 'label_create', 'custom_attributes_list'],
     texto: `# Montar um funil
 
 1. **Entenda o negócio em 3 perguntas:** o que vende, como o lead chega (anúncio, Instagram, indicação, site) e o que acontece até o pagamento.
@@ -41,7 +41,11 @@ export const GUIAS: Guia[] = [
 4. **Campos do card (opcional):** só o que muda decisão, por exemplo origem, valor estimado e próximo passo.
 5. **Etiquetas:** labels_list e proponha só as que faltam (ex.: origem-meta, origem-instagram, quente, recuperacao).
 6. **Mostre o desenho completo e espere o sim:** etapas, campos e etiquetas novas.
-7. **Depois do sim:** pipeline_create com as etapas ativas, na ordem, sem Ganho e Perdido. Em seguida, pipeline_get: se Ganho e Perdido ainda não existirem, crie com pipeline_stage_create (stage_type completed e cancelled); se já existirem como ativas, ajuste o tipo com pipeline_stage_update, sem duplicar. Por fim, label_create para as etiquetas aprovadas.
+7. **Depois do sim:**
+   - **Funil novo:** pipeline_create com as etapas ativas, na ordem, sem Ganho e Perdido.
+   - **Ajuste de funil existente:** nunca crie outro. Use pipeline_update (nome, descrição, campos), pipeline_stage_update (renomear ou mudar o tipo) e pipeline_stage_create (etapa que falta).
+   - Nos dois casos, pipeline_get: se Ganho e Perdido não existirem, crie com pipeline_stage_create (stage_type completed e cancelled); se existirem como ativas, ajuste o tipo com pipeline_stage_update, sem duplicar.
+   - Por fim, label_create para as etiquetas aprovadas.
 8. **Confira:** pipeline_get e mostre o funil criado.
 
 ${REGRAS}`,
@@ -90,16 +94,16 @@ ${REGRAS}`,
     nome: 'criar_jornada',
     titulo: 'Criar uma Jornada (automação) com segurança',
     quando_usar: 'O usuário quer automatizar um passo: boas-vindas, lembrete, follow-up, mover card ou etiquetar sozinho.',
-    ferramentas: ['jornadas_guia', 'journeys_list', 'journey_get', 'journey_duplicate', 'segment_preview', 'journey_create', 'journey_update', 'journey_toggle_active', 'journey_sessions_list'],
+    ferramentas: ['jornadas_guia', 'journeys_list', 'journey_get', 'segment_preview', 'journey_create', 'journey_toggle_active', 'journey_sessions_list'],
     requer: 'jornadas',
     texto: `# Criar uma Jornada
 
 1. **Leia jornadas_guia** antes de montar qualquer gatilho ou nó.
 2. **Descreva em uma frase:** "quando X acontecer, depois de Y, faça Z".
-3. **Procure uma parecida** com journeys_list e journey_get, só para ler.
+3. **Procure uma parecida** com journeys_list e journey_get, só para ler. Se houver, use o desenho dela como modelo, mas não duplique: a cópia pode nascer ligada.
 4. **Público:** se a Jornada filtra contatos, teste a regra com segment_preview (só leitura) e mostre quantos e quais entram.
-5. **Mostre o desenho completo e espere o sim:** gatilho, esperas, mensagens e se vai partir de uma cópia.
-6. **Depois do sim, crie desligada:** journey_duplicate e journey_update, ou journey_create com is_active=false.
+5. **Mostre o desenho completo e espere o sim:** gatilho, esperas e mensagens.
+6. **Depois do sim, crie desligada:** journey_create com is_active=false. Confira com journey_get que ela está desligada; se não estiver, avise o usuário na hora.
 7. **Ligar é outro sim:** avise que, ligada, ela age em contatos reais; só então journey_toggle_active.
 8. **Acompanhe:** depois do primeiro disparo, journey_sessions_list para ver se as sessões completaram ou falharam.
 
