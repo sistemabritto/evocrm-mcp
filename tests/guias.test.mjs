@@ -30,7 +30,7 @@ test('guias: toda ferramenta citada existe no servidor completo', async t => {
     for (const f of g.ferramentas) assert.ok(nomes.has(f), `${g.nome} cita ${f}, que não existe`);
     // nomes de ferramenta escritos no texto também precisam existir
     for (const m of g.texto.matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)) {
-      if (['is_active', 'assignee_type', 'stage_type', 'operation_outcome_unknown', 'follow_up'].includes(m[0])) continue;
+      if (['is_active', 'assignee_type', 'stage_type', 'operation_outcome_unknown', 'follow_up', 'card_fields'].includes(m[0])) continue;
       assert.ok(nomes.has(m[0]), `${g.nome} cita ${m[0]} no texto, que não existe`);
     }
   }
