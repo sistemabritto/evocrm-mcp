@@ -34,3 +34,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
       - uses: docker/build-push-action@v6
         with: { context: ., push: true, tags: '${{ steps.meta.outputs.tags }}', labels: '${{ steps.meta.outputs.labels }}' }
+      # Copia a mesma imagem para o Docker Hub e move o latest. Precisa dos secrets DOCKERHUB_USERNAME e DOCKERHUB_TOKEN.
+      - name: Docker Hub (versão e latest)
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          [ -n "$U" ] && [ -n "$T" ] || { echo "::warning::sem DOCKERHUB_USERNAME/DOCKERHUB_TOKEN: o Docker Hub não foi atualizado"; exit 0; }
+          V=${GITHUB_REF_NAME#v}
+          printf '%s' "$T" | docker login -u "$U" --password-stdin
+          TAGS="-t excarplex/evocrm-mcp:$V"; [[ "$V" == *-* ]] || TAGS="$TAGS -t excarplex/evocrm-mcp:latest"
+          docker buildx imagetools create $TAGS "ghcr.io/${GITHUB_REPOSITORY}:$V"
